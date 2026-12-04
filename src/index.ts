@@ -1,19 +1,25 @@
 /**
  * lite-hl: Universal Heuristic Syntax Highlighter
- * Tokenizes generic programming code without relying on language-specific grammars.
+ * Tokenizes generic programming code without relying on heavy language-specific grammars.
  */
 
-// Escape HTML securely
+const ESCAPE_TEST_RE = /[&<>"']/;
+const ESCAPE_REPLACE_RE = /[&<>"']/g;
+const ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#039;',
+};
+
 function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
+  return ESCAPE_TEST_RE.test(str)
+    ? str.replace(ESCAPE_REPLACE_RE, (ch) => ESCAPE_MAP[ch])
+    : str;
 }
 
-const COMMON_KEYWORDS = [
+const COMMON_KEYWORDS = Array.from(new Set([
   'return', 'if', 'else', 'while', 'for', 'do', 'break', 'continue', 'switch', 'case', 'default',
   'try', 'catch', 'finally', 'throw', 'class', 'function', 'var', 'let', 'const', 'import', 'export', 'from',
   'public', 'private', 'protected', 'static', 'extends', 'implements', 'new', 'this', 'super',
@@ -22,58 +28,104 @@ const COMMON_KEYWORDS = [
   'match', 'with', 'as', 'struct', 'func', 'go', 'chan', 'defer', 'select', 'fallthrough',
   'namespace', 'using', 'pkg', 'mod', 'require', 'fn', 'pub', 'mut', 'impl', 'loop', 'unsafe',
   'trait', 'where', 'macro_rules', 'use', 'int', 'float', 'double', 'char', 'bool',
-  // Shell utilities (deduplicated): keeps robust Bash/Shell coverage.
+  // Shell utilities: keeps robust Bash/Shell coverage
   'bash', 'sh', 'sudo', 'grep', 'sed', 'awk', 'ls', 'cd', 'cp', 'mv', 'rm', 'mkdir', 'chmod', 'chown',
   'git', 'pnpm', 'npm', 'yarn', 'node', 'curl', 'wget', 'echo', 'printf', 'cat', 'find', 'xargs',
-  'alias', 'export', 'set', 'unset', 'read', 'source', 'type', 'which', 'whoami', 'id', 'groups',
+  'alias', 'set', 'unset', 'read', 'source', 'which', 'whoami', 'id', 'groups',
   'ps', 'top', 'kill', 'df', 'du', 'free', 'uname', 'hostname', 'ip', 'ping', 'ssh', 'scp', 'rsync',
   'tar', 'gzip', 'gunzip', 'zip', 'unzip', 'systemctl', 'journalctl', 'docker', 'kubectl',
-  'apt', 'yum', 'brew', 'cargo'
-].join('|');
+  'apt', 'yum', 'brew', 'cargo',
+])).join('|');
 
-// Languages that should render as unadorned plaintext without tokenization
 const PLAIN_TEXT_LANGUAGES = new Set([
-  'plaintext', 'text', 'txt', 'none', 'raw', 'nohighlight', 'no-highlight'
+  'plaintext', 'text', 'txt', 'none', 'raw', 'nohighlight', 'no-highlight',
 ]);
 
-// Languages that follow markdown formatting conventions rather than procedural code
 const MARKDOWN_LANGUAGES = new Set([
-  'markdown', 'md', 'mkd', 'mdx'
+  'markdown', 'md', 'mkd', 'mdx',
 ]);
 
-// Boolean and null constants get their own token type so themes can colour them
-// distinctly (highlight.js uses hljs-literal for true/false/null/None/nil).
 const LITERALS = ['true', 'false', 'null', 'None', 'True', 'False', 'nil'].join('|');
 
-// Markdown structure regex: highlights document structure without false-positive keyword tagging
-const MARKDOWN_REGEX = new RegExp(
-  '(?<comment><!--[\\s\\S]*?-->)' +
-  '|(?<section>^#{1,6}[ \\t][^\\r\\n]*)' +
-  '|(?<code>```[\\s\\S]*?```|`[^`\\r\\n]+`)' +
-  '|(?<quote>^[ \\t]*>[ \\t]?[^\\r\\n]*)' +
-  '|(?<bullet>^[ \\t]*(?:[-*+]|\\d+\\.)[ \\t])' +
-  '|(?<strong>\\*\\*[^\\*\\r\\n]+\\*\\*|__[^_\\r\\n]+__)' +
-  '|(?<emphasis>\\*[^\\*\\r\\n]+\\*|_[^_\\r\\n]+_)' +
-  '|(?<link>\\[[^\\]\\r\\n]+\\]\\([^\\)\\r\\n]+\\))' +
-  '|(?<tag><\\/?[a-zA-Z0-9_-]+(?:\\s+[^>]*?)?>)',
-  'gm'
-);
+/**
+ * Positional capture groups avoid V8 allocating a `match.groups` dictionary object
+ * on every single token across large documentation sites.
+ *
+ * Markdown group indices (1..9):
+ *   1: comment, 2: section, 3: code, 4: quote, 5: bullet, 6: strong, 7: emphasis, 8: link, 9: tag
+ */
+const MARKDOWN_PATTERN =
+  '(<!--[\\s\\S]*?-->)' +
+  '|(^#{1,6}[ \\t][^\\r\\n]*)' +
+  '|(```[\\s\\S]*?```|`[^`\\r\\n]+`)' +
+  '|(^[ \\t]*>[ \\t]?[^\\r\\n]*)' +
+  '|(^[ \\t]*(?:[-*+]|\\d+\\.)[ \\t])' +
+  '|(\\*\\*[^*\\r\\n]+\\*\\*|__[^_\\r\\n]+__)' +
+  '|(\\*[^*\\r\\n]+\\*|_[^_\\r\\n]+_)' +
+  '|(\\[[^\\]\\r\\n]+\\]\\([^)\\r\\n]+\\))' +
+  '|(<\\/?[a-zA-Z0-9_-]+(?:\\s[^<>\\r\\n]*)?>)';
 
-// We use named capture groups so we can easily map matches back to their token types.
-// Order is critical: comments first, then strings, then numbers, then keywords, etc.
-// [^\r\n] handles both Unix (LF) and Windows (CRLF) line endings (fixes issue #3).
-const UNIVERSAL_REGEX = new RegExp(
-  `(?<comment>\\/\\/[^\\r\\n]*|\\/\\*[\\s\\S]*?\\*\\/|#[^\\r\\n]*|<!--[\\s\\S]*?-->)` +
-  `|(?<string>"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)` +
-  `|(?<number>\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b|\\b0x[a-fA-F0-9]+\\b)` +
-  `|(?<literal>\\b(?:${LITERALS})\\b)` +
-  `|(?<keyword>\\b(?:${COMMON_KEYWORDS})\\b)` +
-  `|(?<variable>\\$[a-zA-Z0-9_$]+|\\$\\{[a-zA-Z0-9_$]+\\})` +
-  `|(?<function>[a-zA-Z_$][a-zA-Z0-9_$]*(?=\\s*\\())` +
-  `|(?<property>(?<=\\.)[a-zA-Z_$][a-zA-Z0-9_$]*)` +
-  `|(?<operator>[=+\\-*\\/%&|<>!^~?:]+)`,
-  'g'
-);
+const MD_RAW_CLASSES = [
+  '',
+  'comment',
+  'section',
+  'code',
+  'quote',
+  'bullet',
+  'strong',
+  'emphasis',
+  'link',
+  'tag',
+];
+
+const MD_HLJS_CLASSES = MD_RAW_CLASSES.map((c) => (c ? `hljs-${c}` : ''));
+
+/**
+ * Universal code group indices (1..9):
+ *   1: comment, 2: string, 3: number, 4: literal, 5: keyword, 6: variable, 7: function, 8: property, 9: operator
+ */
+const UNIVERSAL_PATTERN =
+  '(\\/\\/[^\\r\\n]*|\\/\\*[\\s\\S]*?\\*\\/|#[^\\r\\n]*|<!--[\\s\\S]*?-->)' +
+  '|("(?:\\\\[\\s\\S]|[^"\\\\\\r\\n])*"|\'(?:\\\\[\\s\\S]|[^\'\\\\\\r\\n])*\'|`(?:\\\\[\\s\\S]|[^`\\\\])*`)' +
+  '|(\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b|\\b0x[a-fA-F0-9]+\\b)' +
+  `|(\\b(?:${LITERALS})\\b)` +
+  `|(\\b(?:${COMMON_KEYWORDS})\\b)` +
+  '|(\\$[a-zA-Z0-9_$]+|\\$\\{[a-zA-Z0-9_$]+\\})' +
+  '|([a-zA-Z_$][a-zA-Z0-9_$]*(?=\\s*\\())' +
+  '|((?<=\\.)[a-zA-Z_$][a-zA-Z0-9_$]*)' +
+  '|([=+\\-*\\/%&|<>!^~?:]+)';
+
+const UNIV_RAW_CLASSES = [
+  '',
+  'comment',
+  'string',
+  'number',
+  'literal',
+  'keyword',
+  'variable',
+  'function',
+  'property',
+  'operator',
+];
+
+const UNIV_HLJS_CLASSES = [
+  '',
+  'hljs-comment',
+  'hljs-string',
+  'hljs-number',
+  'hljs-literal',
+  'hljs-keyword',
+  'hljs-variable',
+  'hljs-title function_',
+  'hljs-attr',
+  'hljs-operator',
+];
+
+// Token groups guaranteed by regex to never contain HTML metacharacters [&<>"']
+const UNIV_SAFE_GROUPS = [false, false, false, true, true, true, true, true, true, false];
+const MD_SAFE_GROUPS = [false, false, false, false, false, true, false, false, false, false];
+
+const DEFAULT_MAX_LENGTH = 250_000;
 
 export interface HighlightOptions {
   /**
@@ -84,87 +136,84 @@ export interface HighlightOptions {
    * Mimic `highlight.js` class names to maintain compatibility with existing themes.
    */
   mimicHljs?: boolean;
+  /**
+   * Maximum input character length before falling back to escaped plaintext (protects against giant minified bundles).
+   * Default: 250_000
+   */
+  maxLength?: number;
 }
 
 export function highlight(code: string, options: HighlightOptions = {}): { value: string; language: string } {
   const rawLang = options.language ? String(options.language).trim() : '';
-  const langKey = rawLang.toLowerCase();
+  if (typeof code !== 'string' || code.length === 0) {
+    return { value: '', language: rawLang || 'plaintext' };
+  }
 
-  // 1. Plaintext bypass: return securely escaped text with zero span tags
-  if (langKey && PLAIN_TEXT_LANGUAGES.has(langKey)) {
+  const langKey = rawLang.toLowerCase();
+  const maxLen = options.maxLength ?? DEFAULT_MAX_LENGTH;
+
+  // 1. Plaintext bypass or oversized minified bundle guard: return securely escaped text with zero span tags
+  if ((langKey && PLAIN_TEXT_LANGUAGES.has(langKey)) || code.length > maxLen) {
     return {
       value: escapeHtml(code),
-      language: rawLang
+      language: rawLang || 'plaintext',
     };
   }
 
   const isHljs = options.mimicHljs !== false;
   const isMarkdown = Boolean(langKey && MARKDOWN_LANGUAGES.has(langKey));
-  const activeRegex = isMarkdown ? MARKDOWN_REGEX : UNIVERSAL_REGEX;
 
-  // Reset regex state for global regexes
-  activeRegex.lastIndex = 0;
+  // Fresh RegExp state per call avoids shared `lastIndex` re-entrancy hazards
+  const activeRegex = new RegExp(
+    isMarkdown ? MARKDOWN_PATTERN : UNIVERSAL_PATTERN,
+    isMarkdown ? 'gm' : 'g'
+  );
+  const classTable = isMarkdown
+    ? (isHljs ? MD_HLJS_CLASSES : MD_RAW_CLASSES)
+    : (isHljs ? UNIV_HLJS_CLASSES : UNIV_RAW_CLASSES);
+  const safeTable = isMarkdown ? MD_SAFE_GROUPS : UNIV_SAFE_GROUPS;
 
-  let result = '';
+  const chunks: string[] = [];
   let lastIndex = 0;
+  let match: RegExpExecArray | null;
 
-  for (const match of code.matchAll(activeRegex)) {
-    const start = match.index!;
+  while ((match = activeRegex.exec(code)) !== null) {
+    const start = match.index;
     const text = match[0];
-    const groups = match.groups!;
 
-    // Append un-matched text (escaped)
     if (start > lastIndex) {
-      result += escapeHtml(code.slice(lastIndex, start));
+      chunks.push(escapeHtml(code.slice(lastIndex, start)));
     }
     lastIndex = start + text.length;
 
-    // Identify token
-    let tokenType = '';
-    for (const key in groups) {
-      if (groups[key] !== undefined) {
-        tokenType = key;
-        break;
-      }
+    let groupIdx = 1;
+    while (groupIdx <= 9 && match[groupIdx] === undefined) {
+      groupIdx++;
     }
 
-    // Process Token Class
-    let className = tokenType;
-    if (isHljs) {
-      // Remap token types to match highlight.js CSS class names.
-      // comment/string/number/keyword/literal keep their hljs-* names as-is.
-      if (tokenType === 'function') className = 'title function_';
-      else if (tokenType === 'property') className = 'attr';
-      else if (tokenType === 'operator') className = 'operator';
-      else if (tokenType === 'variable') className = 'variable';
-      else if (tokenType === 'section') className = 'section';
-      else if (tokenType === 'bullet') className = 'bullet';
-      else if (tokenType === 'quote') className = 'quote';
-      else if (tokenType === 'strong') className = 'strong';
-      else if (tokenType === 'emphasis') className = 'emphasis';
-      else if (tokenType === 'code') className = 'code';
-      else if (tokenType === 'link') className = 'link';
-      else if (tokenType === 'tag') className = 'tag';
-
-      className = `hljs-${className}`;
-    }
-
-    result += `<span class="${className}">${escapeHtml(text)}</span>`;
+    const className = classTable[groupIdx] || (isHljs ? 'hljs-keyword' : 'keyword');
+    const escapedText = safeTable[groupIdx] ? text : escapeHtml(text);
+    chunks.push(`<span class="${className}">${escapedText}</span>`);
   }
 
-  // Append remaining text
+  if (lastIndex === 0) {
+    return {
+      value: escapeHtml(code),
+      language: rawLang || 'plaintext',
+    };
+  }
+
   if (lastIndex < code.length) {
-    result += escapeHtml(code.slice(lastIndex));
+    chunks.push(escapeHtml(code.slice(lastIndex)));
   }
 
   return {
-    value: result,
-    language: rawLang || 'plaintext'
+    value: chunks.join(''),
+    language: rawLang || 'plaintext',
   };
 }
 
-// Ensure similar API signature to highlight.js
 export default {
   highlight,
-  getLanguage: () => true // Assume support for all languages requested!
+  getLanguage: () => true,
 };

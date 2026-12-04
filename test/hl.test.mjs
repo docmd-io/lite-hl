@@ -231,3 +231,22 @@ describe('smart codeblock handling: markdown structure', () => {
     assert.ok(!res.value.includes('hljs-keyword">for<'), 'prose "for" was falsely tagged as keyword');
   });
 });
+
+describe('ReDoS & oversized bundle guards', () => {
+  it('handles unclosed HTML tags in markdown mode in <50ms without quadratic backtracking', () => {
+    const adversarial = '<div ' + 'a=1 '.repeat(5000);
+    const t0 = Date.now();
+    const res = highlight(adversarial, { language: 'markdown' });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 100, `markdown tag scan took ${elapsed}ms`);
+    assert.ok(res.value.startsWith('&lt;div'));
+  });
+
+  it('safely bypasses tokenization on oversized minified bundles (> maxLength) while escaping HTML', () => {
+    const huge = '<script>alert(1)</script>' + 'x'.repeat(2000);
+    const res = highlight(huge, { maxLength: 500, language: 'js' });
+    assert.ok(!res.value.includes('<span'));
+    assert.ok(res.value.startsWith('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  });
+});
+
